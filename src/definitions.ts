@@ -28,6 +28,13 @@ export interface StartScanOptions {
   forceNDEF?: boolean;
 }
 
+export interface ReaderModeOptions {
+  /**
+   * `true` to detect tags with Android reader mode, `false` to go back to foreground dispatch (default).
+   */
+  enabled: boolean;
+}
+
 export interface NFCPluginBasic {
   /**
    * Checks if NFC is supported on the device. Returns true on all iOS devices, and checks for support on Android.
@@ -96,6 +103,16 @@ export interface NFCPluginBasic {
    * Gets the current NFC status on the device.
    */
   getStatus(): Promise<{ status: NfcStatus }>;
+
+  /**
+   * Switches Android tag detection between foreground dispatch (default) and reader mode.
+   * Enable it to read phones that emulate a card (HCE). While enabled, this device does not
+   * answer as a card itself and NFC taps do not launch other apps.
+   * Can also be turned on from the start with `plugins.NFC.readerMode` in the Capacitor config.
+   * Resolves without doing anything on iOS; rejects on web.
+   * @param options Whether reader mode should be enabled.
+   */
+  setReaderMode(options: ReaderModeOptions): Promise<void>;
 }
 
 export interface NDEFMessages<T extends PayloadType = string> {

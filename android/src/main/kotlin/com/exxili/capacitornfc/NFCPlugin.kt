@@ -39,9 +39,24 @@ import java.nio.charset.Charset
 import java.util.Base64
 
 @CapacitorPlugin(name = "NFC")
-class NFCPlugin : Plugin() {
-    private var writeMode = false
-    private var recordsBuffer: JSArray? = null
+class NFCPlugin : Plugin(), NfcAdapter.ReaderCallback {
+    // Written from plugin calls and read from the reader mode callback, which
+    // runs on a binder thread, so these need to be visible across threads.
+    @Volatile private var writeMode = false
+    @Volatile private var recordsBuffer: JSArray? = null
+
+    // Requested mode (plugin config or setReaderMode) vs. what is currently
+    // registered with the adapter. Both are only touched on the main thread.
+    private var readerModeEnabled = false
+    private var readerModeActive = false
+    private var resumed = false
+
+    // No FLAG_READER_SKIP_NDEF_CHECK: the NFC stack reads the NDEF message
+    // itself, same as it does before delivering a foreground dispatch intent.
+    private val readerModeFlags = NfcAdapter.FLAG_READER_NFC_A or
+        NfcAdapter.FLAG_READER_NFC_B or
+        NfcAdapter.FLAG_READER_NFC_F or
+        NfcAdapter.FLAG_READER_NFC_V
 
     private val techListsArray = arrayOf(arrayOf<String>(
         IsoDep::class.java.name,
@@ -56,6 +71,11 @@ class NFCPlugin : Plugin() {
         NfcV::class.java.name
     ))
 
+    override fun load() {
+        super.load()
+        readerModeEnabled = config.getBoolean("readerMode", false)
+    }
+
     public override fun handleOnNewIntent(intent: Intent?) {
         super.handleOnNewIntent(intent)
 
@@ -65,13 +85,37 @@ class NFCPlugin : Plugin() {
 
         if (writeMode) {
             Log.d("NFC", "WRITE MODE START")
-            handleWriteTag(intent)
+            handleWriteTag(getTagFromIntent(intent))
             writeMode = false
             recordsBuffer = null
         }
     else if (ACTION_NDEF_DISCOVERED == intent.action || ACTION_TAG_DISCOVERED == intent.action || ACTION_TECH_DISCOVERED == intent.action) {
             Log.d("NFC", "READ MODE START")
-            handleReadTag(intent)
+            handleReadTag(
+                getTagFromIntent(intent),
+                getNdefMessagesFromIntent(intent),
+                intent.getByteArrayExtra(NfcAdapter.EXTRA_ID)
+            )
+        }
+    }
+
+    // Reader mode counterpart of handleOnNewIntent. Called on a binder thread,
+    // not the main thread, so the tag I/O below does not block the UI.
+    override fun onTagDiscovered(tag: Tag?) {
+        if (tag == null) {
+            return
+        }
+
+        Log.d("NFC", "Reader mode: tag discovered, techs=${tag.techList.joinToString()}")
+
+        if (writeMode) {
+            Log.d("NFC", "WRITE MODE START")
+            handleWriteTag(tag)
+            writeMode = false
+            recordsBuffer = null
+        } else {
+            Log.d("NFC", "READ MODE START")
+            handleReadTag(tag, null, null)
         }
     }
 
@@ -118,15 +162,63 @@ class NFCPlugin : Plugin() {
         call.resolve(ret)
     }
 
+    @PluginMethod
+    fun setReaderMode(call: PluginCall) {
+        val enabled = call.getBoolean("enabled")
+        if (enabled == null) {
+            call.reject("'enabled' is required")
+            return
+        }
+
+        this.activity.runOnUiThread {
+            readerModeEnabled = enabled
+            // If the app is in the foreground, switch right away; otherwise
+            // the next resume picks up the new value.
+            if (resumed && readerModeActive != enabled) {
+                stopTagDetection()
+                startTagDetection()
+            }
+            call.resolve()
+        }
+    }
+
     override fun handleOnPause() {
         super.handleOnPause()
-        getDefaultAdapter(this.activity)?.disableForegroundDispatch(this.activity)
+        resumed = false
+        stopTagDetection()
     }
 
     override fun handleOnResume() {
         super.handleOnResume()
-        if(getDefaultAdapter(this.activity) == null) return;
+        resumed = true
+        startTagDetection()
+    }
 
+    private fun startTagDetection() {
+        val adapter = getDefaultAdapter(this.activity) ?: return
+
+        if (readerModeEnabled) {
+            adapter.enableReaderMode(this.activity, this, readerModeFlags, null)
+            readerModeActive = true
+            Log.d("NFC", "Reader mode enabled")
+        } else {
+            enableForegroundDispatch(adapter)
+        }
+    }
+
+    private fun stopTagDetection() {
+        val adapter = getDefaultAdapter(this.activity) ?: return
+
+        if (readerModeActive) {
+            adapter.disableReaderMode(this.activity)
+            readerModeActive = false
+            Log.d("NFC", "Reader mode disabled")
+        } else {
+            adapter.disableForegroundDispatch(this.activity)
+        }
+    }
+
+    private fun enableForegroundDispatch(adapter: NfcAdapter) {
         val intent = Intent(context, this.activity.javaClass).apply {
             addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
         }
@@ -167,7 +259,7 @@ class NFCPlugin : Plugin() {
                 IntentFilter(ACTION_TAG_DISCOVERED)
             )
 
-        getDefaultAdapter(this.activity).enableForegroundDispatch(
+        adapter.enableForegroundDispatch(
             this.activity,
             pendingIntent,
             intentFilter,
@@ -175,7 +267,7 @@ class NFCPlugin : Plugin() {
         )
     }
 
-    private fun handleWriteTag(intent: Intent) {
+    private fun handleWriteTag(tag: Tag?) {
         val records = recordsBuffer?.toList<JSONObject>()
         if(records != null) {
             val ndefRecords = mutableListOf<NdefRecord>()
@@ -242,7 +334,6 @@ class NFCPlugin : Plugin() {
                 }
 
                 val ndefMessage = NdefMessage(ndefRecords.toTypedArray())
-                val tag = getTagFromIntent(intent)
                 var ndef = Ndef.get(tag)
 
                 if (ndef == null) {
@@ -349,16 +440,17 @@ class NFCPlugin : Plugin() {
         }
     }
 
-    private fun handleReadTag(intent: Intent) {
+    // intentMessages and intentTagId carry the intent extras on the foreground
+    // dispatch path; reader mode has no intent and passes null for both.
+    private fun handleReadTag(tag: Tag?, intentMessages: Array<NdefMessage>?, intentTagId: ByteArray?) {
         val jsResponse = JSObject()
         val ndefMessages = JSArray()
 
         // Get tag information regardless of NDEF content
-        val tag: Tag? = getTagFromIntent(intent)
         val tagInfo = tag?.let { extractTagInfo(it) }
 
         // Try to obtain raw NDEF messages first (ACTION_NDEF_DISCOVERED path)
-        val receivedMessages = getNdefMessagesFromIntent(intent)
+        val receivedMessages = intentMessages
 
         if (receivedMessages != null && receivedMessages.isNotEmpty()) {
             // Standard NDEF-discovered path
@@ -366,7 +458,7 @@ class NFCPlugin : Plugin() {
                 ndefMessages.put(ndefMessageToJS(message))
             }
         } else {
-            // For ACTION_TAG_DISCOVERED or ACTION_TECH_DISCOVERED we may still have an NDEF tag.
+            // For ACTION_TAG_DISCOVERED, ACTION_TECH_DISCOVERED or reader mode we may still have an NDEF tag.
             var added = false
             if (tag != null) {
                 val ndef = Ndef.get(tag)
@@ -390,7 +482,7 @@ class NFCPlugin : Plugin() {
 
                 // If no NDEF message found, fallback to tag ID (legacy behavior)
                 if (!added) {
-                    val tagId = intent.getByteArrayExtra(NfcAdapter.EXTRA_ID) ?: tag.id
+                    val tagId = intentTagId ?: tag.id
                     val result = if (tagId != null) byteArrayToHexString(tagId) else ""
                     val rec = JSObject()
                     rec.put("type", "ID")

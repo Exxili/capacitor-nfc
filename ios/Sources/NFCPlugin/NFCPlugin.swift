@@ -12,7 +12,8 @@ public class NFCPlugin: CAPPlugin, CAPBridgedPlugin {
         CAPPluginMethod(name: "startScan", returnType: CAPPluginReturnPromise),
     CAPPluginMethod(name: "cancelScan", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "writeNDEF", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "getStatus", returnType: CAPPluginReturnPromise)
+        CAPPluginMethod(name: "getStatus", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "setReaderMode", returnType: CAPPluginReturnPromise)
     ]
 
     private let reader = NFCReader()
@@ -177,5 +178,10 @@ public class NFCPlugin: CAPPlugin, CAPBridgedPlugin {
         call.resolve([
             "status": status
         ])
+    }
+
+    @objc func setReaderMode(_ call: CAPPluginCall) {
+        // Android only. An iOS reader session never answers as a card, so there is nothing to switch.
+        call.resolve()
     }
 }

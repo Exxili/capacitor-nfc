@@ -5,6 +5,7 @@ A Capacitor plugin for reading and writing NFC tags on iOS and Android devices. 
 - Read NDEF messages from NFC tags.
 - Write NDEF messages to NFC tags.
 - Check whether NFC is enabled, disabled, or unsupported.
+- Read phones that emulate an NDEF tag through host card emulation (HCE).
 
 **Note**: NFC functionality is only available on compatible iOS devices running iOS 13.0 or later.
 
@@ -18,7 +19,9 @@ This project is maintained on a best-effort basis. No response, review, or relea
   - [iOS Setup](#ios-setup)
     - [1. Enable NFC Capability](#1-enable-nfc-capability)
     - [2. Add Usage Description](#2-add-usage-description)
+    - [3. Reading phones that emulate a card (HCE)](#3-reading-phones-that-emulate-a-card-hce)
   - [Android Setup](#android-setup)
+    - [Reader mode (reading phones that emulate a card)](#reader-mode-reading-phones-that-emulate-a-card)
   - [Usage](#usage)
     - [Reading NFC Tags](#reading-nfc-tags)
     - [Writing NFC Tags](#writing-nfc-tags)
@@ -30,6 +33,7 @@ This project is maintained on a best-effort basis. No response, review, or relea
       - [`cancelScan()`](#cancelscan)
       - [`writeNDEF(options: NDEFWriteOptions<T extends string | number[] | Uint8Array = string>)`](#writendefoptions-ndefwriteoptionst-extends-string--number--uint8array--string)
       - [`cancelWriteAndroid()`](#cancelwriteandroid)
+      - [`setReaderMode(options: ReaderModeOptions)`](#setreadermodeoptions-readermodeoptions)
     - [Listeners](#listeners)
       - [`onRead(listener: (data: NDEFMessagesTransformable) => void)`](#onreadlistener-data-ndefmessagestransformable--void)
     - [Interfaces](#interfaces)
@@ -99,6 +103,19 @@ In your `Info.plist` file (usually located at `ios/App/App/Info.plist`), add:
 
 Replace the description with a message that explains why your app needs NFC access.
 
+### 3. Reading phones that emulate a card (HCE)
+
+A phone emulating an NDEF Type 4 tag is detected by the `full` and `compat` reader modes as an ISO 7816 tag. iOS only reports ISO 7816 tags whose application identifier (AID) is declared by the reading app, so add the NDEF Type 4 AID `D2760000850101` to `Info.plist`:
+
+```xml
+<key>com.apple.developer.nfc.readersession.iso7816.select-identifiers</key>
+<array>
+  <string>D2760000850101</string>
+</array>
+```
+
+Without it, the emulated card is not delivered to the plugin in those modes. The `ndef` mode (`startScan({ mode: 'ndef' })`) selects the NDEF application on its own and does not need this entry, but it does not report `tagInfo`.
+
 ## Android Setup
 
 Add the following to your `AndroidManifest.xml` file:
@@ -107,6 +124,33 @@ Add the following to your `AndroidManifest.xml` file:
 <uses-permission android:name="android.permission.NFC" />
 <uses-feature android:name="android.hardware.nfc" android:required="true" />
 ```
+
+### Reader mode (reading phones that emulate a card)
+
+By default the plugin detects tags with Android's foreground dispatch. That works for physical tags, but not reliably for another Android phone that emulates a card (HCE): with foreground dispatch both phones keep alternating between looking for tags and answering as a card, so the emulating phone can end up acting as the reader and nothing is read.
+
+Reader mode fixes this. The reading phone only looks for tags and stops answering as a card, so the other phone always takes the card role. It is opt-in, and the `nfcTag`, `nfcError` and `nfcWriteSuccess` events keep the same shape in both modes.
+
+Enable it from the start in your Capacitor config:
+
+```typescript
+// capacitor.config.ts
+const config: CapacitorConfig = {
+  plugins: {
+    NFC: {
+      readerMode: true,
+    },
+  },
+};
+```
+
+or at runtime with [`setReaderMode`](#setreadermodeoptions-readermodeoptions):
+
+```typescript
+await NFC.setReaderMode({ enabled: true });
+```
+
+Side effect: while reader mode is active and your app is in the foreground, the phone does not answer as a card (its own HCE services and wallet payments do not respond) and NFC taps do not launch other apps. Normal behavior returns when the app is paused or reader mode is disabled.
 
 ## Usage
 
@@ -296,7 +340,7 @@ Immediately invalidates the active iOS CoreNFC reader session (if any). Useful w
 Platform notes:
 
 - iOS: Actively ends the session. Calling `startScan()` again after the returned promise resolves is safe.
-- Android: No-op (Android is always passively listening via foreground dispatch; you generally just ignore future events or control UI state).
+- Android: No-op (Android is always passively listening via foreground dispatch or reader mode; you generally just ignore future events or control UI state).
 
 ```typescript
 await NFC.cancelScan(); // iOS: ends session; Android: no-op
@@ -346,6 +390,28 @@ NFC.writeNDEF(options)
 #### `cancelWriteAndroid()`
 
 Cancels an Android NFC write operation. Android does not have a native UI for NFC tag writing, so this method allows developers to hook up a custom UI to cancel an in-progress scan.
+
+#### `setReaderMode(options: ReaderModeOptions)`
+
+Available since **0.1.0**. Switches Android tag detection between foreground dispatch (`enabled: false`, the default) and reader mode (`enabled: true`). Use reader mode when your app needs to read phones that emulate a card; see [Reader mode](#reader-mode-reading-phones-that-emulate-a-card) for the details and its side effect.
+
+The change applies immediately if the app is in the foreground, and on the next resume otherwise. The value passed here overrides `plugins.NFC.readerMode` until the app process restarts.
+
+Platform notes:
+
+- Android: switches the detection mode.
+- iOS: resolves without doing anything (an iOS reader session never answers as a card).
+- Web: rejects with `NFC is not supported on web`.
+
+**Parameters**:
+
+- `options: ReaderModeOptions` - `{ enabled: boolean }`.
+
+**Returns**: `Promise<void>`
+
+```typescript
+await NFC.setReaderMode({ enabled: true });
+```
 
 ### Listeners
 
@@ -511,6 +577,16 @@ interface StartScanOptions {
   forceFull?: boolean;
   forceCompat?: boolean;
   forceNDEF?: boolean;
+}
+```
+
+#### `ReaderModeOptions`
+
+Options for `setReaderMode` (Android).
+
+```typescript
+interface ReaderModeOptions {
+  enabled: boolean;
 }
 ```
 
