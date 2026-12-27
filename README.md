@@ -5,6 +5,7 @@ A Capacitor plugin for reading and writing NFC tags on iOS and Android devices. 
 - Read NDEF messages from NFC tags.
 - Write NDEF messages to NFC tags.
 - Check whether NFC is enabled, disabled, or unsupported.
+- Use Android reader mode to read another phone that emulates an NDEF tag through host card emulation (HCE).
 
 **Note**: NFC functionality is only available on compatible iOS devices running iOS 13.0 or later.
 
@@ -19,6 +20,7 @@ This project is maintained on a best-effort basis. No response, review, or relea
     - [1. Enable NFC Capability](#1-enable-nfc-capability)
     - [2. Add Usage Description](#2-add-usage-description)
   - [Android Setup](#android-setup)
+    - [Reader mode (reading phones that emulate a card)](#reader-mode-reading-phones-that-emulate-a-card)
   - [Usage](#usage)
     - [Reading NFC Tags](#reading-nfc-tags)
     - [Writing NFC Tags](#writing-nfc-tags)
@@ -30,10 +32,12 @@ This project is maintained on a best-effort basis. No response, review, or relea
       - [`cancelScan()`](#cancelscan)
       - [`writeNDEF(options: NDEFWriteOptions<T extends string | number[] | Uint8Array = string>)`](#writendefoptions-ndefwriteoptionst-extends-string--number--uint8array--string)
       - [`cancelWriteAndroid()`](#cancelwriteandroid)
+      - [`setReaderMode(options: ReaderModeOptions)`](#setreadermodeoptions-readermodeoptions)
     - [Listeners](#listeners)
       - [`onRead(listener: (data: NDEFMessagesTransformable) => void)`](#onreadlistener-data-ndefmessagestransformable--void)
     - [Interfaces](#interfaces)
       - [`NDEFWriteOptions`](#ndefwriteoptions)
+      - [`ReaderModeOptions`](#readermodeoptions)
       - [`NDEFMessagesTransformable`](#ndefmessagestransformable)
       - [`NDEFMessages`](#ndefmessages)
       - [`NDEFMessage`](#ndefmessage)
@@ -107,6 +111,33 @@ Add the following to your `AndroidManifest.xml` file:
 <uses-permission android:name="android.permission.NFC" />
 <uses-feature android:name="android.hardware.nfc" android:required="true" />
 ```
+
+### Reader mode (reading phones that emulate a card)
+
+By default, the plugin uses Android's foreground dispatch. When two phones are close together, either phone can become the reader. Enable reader mode on the phone that should read the other phone's emulated card.
+
+Both modes use the same `nfcTag`, `nfcError` and `nfcWriteSuccess` events. If the other phone has stopped emulating a tag, you may receive an `ID` record with a random identifier. Check for the NDEF record you expect.
+
+To enable reader mode at startup, add the following setting to your Capacitor config.
+
+```typescript
+// capacitor.config.ts
+const config: CapacitorConfig = {
+  plugins: {
+    NFC: {
+      readerMode: true,
+    },
+  },
+};
+```
+
+You can also switch modes at runtime with [`setReaderMode`](#setreadermodeoptions-readermodeoptions).
+
+```typescript
+await NFC.setReaderMode({ enabled: true });
+```
+
+While reader mode is active in the foreground, this phone cannot act as a card for HCE or wallet payments. NFC taps also stop launching other apps. Normal behavior returns when the app pauses or you disable reader mode.
 
 ## Usage
 
@@ -296,7 +327,7 @@ Immediately invalidates the active iOS CoreNFC reader session (if any). Useful w
 Platform notes:
 
 - iOS: Actively ends the session. Calling `startScan()` again after the returned promise resolves is safe.
-- Android: No-op (Android is always passively listening via foreground dispatch; you generally just ignore future events or control UI state).
+- Android: No-op (Android is always passively listening via foreground dispatch or reader mode; you generally just ignore future events or control UI state).
 
 ```typescript
 await NFC.cancelScan(); // iOS: ends session; Android: no-op
@@ -346,6 +377,28 @@ NFC.writeNDEF(options)
 #### `cancelWriteAndroid()`
 
 Cancels an Android NFC write operation. Android does not have a native UI for NFC tag writing, so this method allows developers to hook up a custom UI to cancel an in-progress scan.
+
+#### `setReaderMode(options: ReaderModeOptions)`
+
+Available since **0.0.15**. Switches Android tag detection between foreground dispatch (`enabled: false`, the default) and [reader mode](#reader-mode-reading-phones-that-emulate-a-card) (`enabled: true`).
+
+The change applies immediately if the app is in the foreground, and on the next resume otherwise. The value overrides `plugins.NFC.readerMode` for the lifetime of the plugin instance.
+
+Platform notes:
+
+- Android: switches the detection mode.
+- iOS: resolves without changing the scan session.
+- Web: rejects with `NFC is not supported on web`.
+
+**Parameters**:
+
+- `options: ReaderModeOptions` - `{ enabled: boolean }`.
+
+**Returns**: `Promise<void>`
+
+```typescript
+await NFC.setReaderMode({ enabled: true });
+```
 
 ### Listeners
 
@@ -511,6 +564,16 @@ interface StartScanOptions {
   forceFull?: boolean;
   forceCompat?: boolean;
   forceNDEF?: boolean;
+}
+```
+
+#### `ReaderModeOptions`
+
+Options for `setReaderMode` (Android).
+
+```typescript
+interface ReaderModeOptions {
+  enabled: boolean;
 }
 ```
 

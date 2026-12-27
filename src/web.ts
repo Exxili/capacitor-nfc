@@ -26,4 +26,8 @@ export class NFCWeb extends WebPlugin {
   async getStatus(): Promise<{ status: NfcStatus }> {
     return { status: 'NOT_SUPPORTED' };
   }
+
+  async setReaderMode(): Promise<void> {
+    throw new Error('NFC is not supported on web');
+  }
 }
