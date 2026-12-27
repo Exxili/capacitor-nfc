@@ -33,12 +33,14 @@ import CoreNFC
         }
     }
 
-    private var readerSession: NFCTagReaderSession?
-    private var ndefReaderSession: NFCNDEFReaderSession?
+    // Both Core NFC sessions and the plugin use the main queue. Only the current
+    // session may deliver a result, report an error or schedule another attempt.
+    private var activeSession: NFCReaderSession?
     private var readerMode: ReaderMode = .fullTag
     private var autoRestartWorkItem: DispatchWorkItem?
     private var entitlementFailureDetected = false
     private var lastFallbackSignature: (mode: ReaderMode, reason: String?)?
+
     /// Texts the app shows below the system title of the scan sheet, set for every scan. A missing text keeps the
     /// English default of the plugin.
     private var promptText: String?
@@ -113,47 +115,38 @@ import CoreNFC
     }
 
     @objc public func startScanning() {
-        print("NFCReader startScanning called")
-        guard NFCNDEFReaderSession.readingAvailable else {
-            print("NFC scanning not supported on this device")
-            return
-        }
+        cancelScanning()
+        guard NFCNDEFReaderSession.readingAvailable else { return }
         if readerMode != .fullTag {
             let reason = entitlementFailureDetected ? "missing-entitlement" : nil
             emitFallbackMetadata(for: readerMode, reason: reason)
         }
-
-        autoRestartWorkItem?.cancel()
         startCurrentModeSession()
     }
 
     @objc public func cancelScanning() {
         autoRestartWorkItem?.cancel()
         autoRestartWorkItem = nil
-        if let session = readerSession { session.invalidate() }
-        if let ndef = ndefReaderSession { ndef.invalidate() }
-        readerSession = nil
-        ndefReaderSession = nil
+        let previous = activeSession
+        activeSession = nil
         lastFallbackSignature = nil
+        previous?.invalidate()
+    }
+
+    // Core NFC uses the same cancellation code for the sheet's Cancel button and
+    // invalidate(). Detach before ending a session ourselves so its callback is ignored.
+    private func detach(_ session: NFCReaderSession) -> Bool {
+        guard session === activeSession else { return false }
+        activeSession = nil
+        lastFallbackSignature = nil
+        return true
     }
 
     public func tagReaderSession(_ session: NFCTagReaderSession, didInvalidateWithError error: Error) {
-        print("NFC reader session error: \(error.localizedDescription)")
-        lastFallbackSignature = nil
-        readerSession = nil
-        guard let nfcError = error as? NFCReaderError else {
-            onError?(error)
+        guard detach(session) else { return }
+        if let nfcError = error as? NFCReaderError, handleEntitlementOrSystemErrors(nfcError) {
             return
         }
-
-        if handleEntitlementOrSystemErrors(nfcError) {
-            return
-        }
-
-        if nfcError.code == .readerSessionInvalidationErrorUserCanceled {
-            return
-        }
-
         onError?(error)
     }
 
@@ -171,36 +164,22 @@ import CoreNFC
     }
 
     private func beginTagSession(pollingOption: NFCTagReaderSession.PollingOption) {
-        guard NFCTagReaderSession.readingAvailable else {
-            print("[NFC] Tag reading not supported on this device")
+        guard NFCTagReaderSession.readingAvailable,
+              let session = NFCTagReaderSession(pollingOption: pollingOption, delegate: self, queue: .main) else {
+            print("[NFC] Tag reader session unavailable.")
             return
         }
-        DispatchQueue.main.async {
-            if let existingSession = self.readerSession {
-                existingSession.invalidate()
-            }
-            self.ndefReaderSession?.invalidate()
-            self.ndefReaderSession = nil
-
-            guard let session = NFCTagReaderSession(pollingOption: pollingOption, delegate: self, queue: nil) else {
-                print("[NFC] Failed to create NFCTagReaderSession (nil).")
-                return
-            }
-            session.alertMessage = self.promptMessage()
-            self.readerSession = session
-            session.begin()
-        }
+        session.alertMessage = promptMessage()
+        activeSession = session
+        session.begin()
     }
 
     private func beginNDEFFallbackSession() {
         guard NFCNDEFReaderSession.readingAvailable else { return }
-        DispatchQueue.main.async {
-            if self.ndefReaderSession != nil { return }
-            let session = NFCNDEFReaderSession(delegate: self, queue: nil, invalidateAfterFirstRead: false)
-            session.alertMessage = self.promptText ?? "Hold your iPhone near the NFC tag. (NDEF mode)"
-            self.ndefReaderSession = session
-            session.begin()
-        }
+        let session = NFCNDEFReaderSession(delegate: self, queue: .main, invalidateAfterFirstRead: false)
+        session.alertMessage = promptText ?? "Hold your iPhone near the NFC tag. (NDEF mode)"
+        activeSession = session
+        session.begin()
     }
 
     private func scheduleRestart(after delay: TimeInterval = 0.25) {
@@ -228,9 +207,7 @@ import CoreNFC
         if let reason = reason {
             metadata["reason"] = reason
         }
-        DispatchQueue.main.async {
-            self.onNDEFMessageReceived?([], metadata)
-        }
+        onNDEFMessageReceived?([], metadata)
     }
 
     private func handleEntitlementOrSystemErrors(_ error: NFCReaderError) -> Bool {
@@ -267,118 +244,78 @@ import CoreNFC
 
     // MARK: - NFCNDEFReaderSessionDelegate
     public func readerSession(_ session: NFCNDEFReaderSession, didInvalidateWithError error: Error) {
-        print("NDEF reader session error: \(error.localizedDescription)")
-        if session === ndefReaderSession {
-            ndefReaderSession = nil
-            lastFallbackSignature = nil
-        }
+        guard detach(session) else { return }
         onError?(error)
     }
 
-    // Called when the NFCNDEFReaderSession becomes active (needed to silence runtime delegate warning)
     public func readerSessionDidBecomeActive(_ session: NFCNDEFReaderSession) {
-        let isFallback = (session === ndefReaderSession)
-        print("NDEF reader session became active (fallback mode: \(isFallback))")
-        if isFallback {
-            let reason = entitlementFailureDetected ? "missing-entitlement" : nil
-            emitFallbackMetadata(for: .ndefFallback, reason: reason)
-        }
+        guard session === activeSession else { return }
+        let reason = entitlementFailureDetected ? "missing-entitlement" : nil
+        emitFallbackMetadata(for: .ndefFallback, reason: reason)
     }
 
     public func readerSession(_ session: NFCNDEFReaderSession, didDetect tags: [NFCNDEFTag]) {
-        // Mirror writer logic for reading first NDEF tag
+        guard session === activeSession else { return }
         if tags.count > 1 {
-            let retryInterval = DispatchTimeInterval.milliseconds(500)
-            session.alertMessage = self.multipleTagsMessage("More than one tag detected. Please try again.")
-            DispatchQueue.global().asyncAfter(deadline: .now() + retryInterval) {
+            session.alertMessage = multipleTagsMessage("More than one tag detected. Please try again.")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                guard session === self.activeSession else { return }
                 session.restartPolling()
             }
             return
         }
         guard let tag = tags.first else { return }
-        session.connect(to: tag) { connectError in
-            if let connectError = connectError {
-                session.invalidate(errorMessage: self.readErrorMessage("Unable to connect to tag."))
-                self.onError?(connectError)
+        session.connect(to: tag) { error in
+            guard session === self.activeSession else { return }
+            if let error = error {
+                self.fail(session, message: "Unable to connect to tag.", error: error)
                 return
             }
-            tag.queryNDEFStatus { status, _, statusError in
-                if let statusError = statusError {
-                    session.invalidate(errorMessage: self.readErrorMessage("Unable to query the NDEF status of tag."))
-                    self.onError?(statusError)
-                    return
-                }
-                guard status != .notSupported else {
-                    session.invalidate(errorMessage: self.readErrorMessage("Tag is not NDEF compliant."))
-                    return
-                }
-                tag.readNDEF { message, readError in
-                    if let readError = readError {
-                        session.invalidate(errorMessage: self.readErrorMessage("Failed to read NDEF message."))
-                        self.onError?(readError)
-                        return
-                    }
-                    if let message = message {
-                        session.alertMessage = self.successMessage("Found 1 NDEF message.")
-                        session.invalidate()
-                        self.onNDEFMessageReceived?([message], nil)
-                    } else {
-                        session.alertMessage = self.successMessage("No NDEF message found.")
-                        session.invalidate()
-                        self.onNDEFMessageReceived?([], nil)
-                    }
-                }
-            }
+            self.readNDEF(from: tag, session: session, tagInfo: nil)
         }
     }
 
-    // Some SDK versions (and build settings) still require this legacy delegate method.
+    // The legacy delegate has no tag information.
     public func readerSession(_ session: NFCNDEFReaderSession, didDetectNDEFs messages: [NFCNDEFMessage]) {
-        // Forward directly; no tag info available in this callback.
         if !messages.isEmpty {
-            session.invalidate()
-            onNDEFMessageReceived?(messages, nil)
+            finish(session, messages: messages, tagInfo: nil)
         }
     }
 
+    // MARK: - NFCTagReaderSessionDelegate
     public func tagReaderSession(_ session: NFCTagReaderSession, didDetect tags: [NFCTag]) {
+        guard session === activeSession else { return }
         if tags.count > 1 {
-            let retryInterval = DispatchTimeInterval.milliseconds(500)
-            session.alertMessage = self.multipleTagsMessage("More than one tag detected. Please remove extra tags and try again.")
-            DispatchQueue.global().asyncAfter(deadline: .now() + retryInterval) {
+            session.alertMessage = multipleTagsMessage("More than one tag detected. Please remove extra tags and try again.")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                guard session === self.activeSession else { return }
                 session.restartPolling()
             }
             return
         }
-
         guard let tag = tags.first else {
-            session.invalidate(errorMessage: self.readErrorMessage("No tag found."))
+            fail(session, message: "No tag found.")
             return
         }
-        session.connect(to: tag) { (error: Error?) in
+        session.connect(to: tag) { error in
+            guard session === self.activeSession else { return }
             if let error = error {
-                session.invalidate(errorMessage: self.readErrorMessage("Unable to connect to tag."))
-                self.onError?(error)
+                self.fail(session, message: "Unable to connect to tag.", error: error)
                 return
             }
 
-            // Extract tag information
-            let tagInfo = self.extractTagInfo(from: tag)
-
-            // Try to read NDEF if the tag supports it
-            if case let .iso7816(iso7816Tag) = tag {
-                self.handleISO7816Tag(iso7816Tag, session: session, tagInfo: tagInfo)
-            } else if case let .miFare(miFareTag) = tag {
-                self.handleMiFareTag(miFareTag, session: session, tagInfo: tagInfo)
-            } else if case let .feliCa(feliCaTag) = tag {
-                self.handleFeliCaTag(feliCaTag, session: session, tagInfo: tagInfo)
-            } else if case let .iso15693(iso15693Tag) = tag {
-                self.handleISO15693Tag(iso15693Tag, session: session, tagInfo: tagInfo)
-            } else {
-                // Unknown tag type, still return tag info
-                session.alertMessage = self.successMessage("Tag detected but no NDEF message found.")
-                session.invalidate()
-                self.onNDEFMessageReceived?([], tagInfo)
+            let info = self.extractTagInfo(from: tag)
+            switch tag {
+            case .miFare(let tag):
+                self.readNDEF(from: tag, session: session, tagInfo: info)
+            case .feliCa(let tag):
+                self.readNDEF(from: tag, session: session, tagInfo: info)
+            case .iso15693(let tag):
+                self.readNDEF(from: tag, session: session, tagInfo: info)
+            case .iso7816:
+                self.finish(session, messages: [], tagInfo: info)
+            @unknown default:
+                self.finish(session, messages: [], tagInfo: info)
             }
         }
     }
@@ -420,129 +357,51 @@ import CoreNFC
         return tagInfo
     }
 
-    private func handleMiFareTag(_ miFareTag: NFCMiFareTag, session: NFCTagReaderSession, tagInfo: [String: Any]) {
-        miFareTag.queryNDEFStatus { (ndefStatus: NFCNDEFStatus, capacity: Int, error: Error?) in
+    // MARK: - Shared read and completion paths
+    private func readNDEF(from tag: NFCNDEFTag, session: NFCReaderSession, tagInfo: [String: Any]?) {
+        tag.queryNDEFStatus { status, capacity, error in
+            guard session === self.activeSession else { return }
             if let error = error {
-                session.invalidate(errorMessage: self.readErrorMessage("Unable to query NDEF status of tag."))
-                self.onError?(error)
+                let message = tagInfo == nil ? "Unable to query the NDEF status of tag." : "Unable to query NDEF status of tag."
+                self.fail(session, message: message, error: error)
+                return
+            }
+            if status == .notSupported {
+                if let tagInfo = tagInfo {
+                    self.finish(session, messages: [], tagInfo: tagInfo)
+                } else {
+                    self.fail(session, message: "Tag is not NDEF compliant.")
+                }
                 return
             }
 
-            if ndefStatus == .notSupported {
-                session.alertMessage = self.successMessage("Tag detected but no NDEF message found.")
-                session.invalidate()
-                self.onNDEFMessageReceived?([], tagInfo)
-                return
-            }
-
-            var updatedTagInfo = tagInfo
-            updatedTagInfo["maxSize"] = capacity
-            updatedTagInfo["isWritable"] = ndefStatus == .readWrite
-
-            miFareTag.readNDEF { (message: NFCNDEFMessage?, error: Error?) in
+            var info = tagInfo
+            info?["maxSize"] = capacity
+            info?["isWritable"] = status == .readWrite
+            tag.readNDEF { message, error in
+                guard session === self.activeSession else { return }
                 if let error = error {
-                    session.invalidate(errorMessage: self.readErrorMessage("Failed to read NDEF from tag."))
-                    self.onError?(error)
+                    let text = tagInfo == nil ? "Failed to read NDEF message." : "Failed to read NDEF from tag."
+                    self.fail(session, message: text, error: error)
                     return
                 }
-
-                if let message = message {
-                    session.alertMessage = self.successMessage("Found 1 NDEF message.")
-                    session.invalidate()
-                    self.onNDEFMessageReceived?([message], updatedTagInfo)
-                } else {
-                    session.alertMessage = self.successMessage("Tag detected but no NDEF message found.")
-                    session.invalidate()
-                    self.onNDEFMessageReceived?([], updatedTagInfo)
-                }
+                self.finish(session, messages: message.map { [$0] } ?? [], tagInfo: info)
             }
         }
     }
 
-    private func handleISO7816Tag(_ iso7816Tag: NFCISO7816Tag, session: NFCTagReaderSession, tagInfo: [String: Any]) {
-        // ISO7816 tags don't typically support NDEF directly
-        session.alertMessage = self.successMessage("Tag detected but no NDEF message found.")
+    private func finish(_ session: NFCReaderSession, messages: [NFCNDEFMessage], tagInfo: [String: Any]?) {
+        guard detach(session) else { return }
+        let emptyText = tagInfo == nil ? "No NDEF message found." : "Tag detected but no NDEF message found."
+        let foundText = messages.count == 1 ? "Found 1 NDEF message." : "Found \(messages.count) NDEF messages."
+        session.alertMessage = successMessage(messages.isEmpty ? emptyText : foundText)
         session.invalidate()
-        self.onNDEFMessageReceived?([], tagInfo)
+        onNDEFMessageReceived?(messages, tagInfo)
     }
 
-    private func handleFeliCaTag(_ feliCaTag: NFCFeliCaTag, session: NFCTagReaderSession, tagInfo: [String: Any]) {
-        feliCaTag.queryNDEFStatus { (ndefStatus: NFCNDEFStatus, capacity: Int, error: Error?) in
-            if let error = error {
-                session.invalidate(errorMessage: self.readErrorMessage("Unable to query NDEF status of tag."))
-                self.onError?(error)
-                return
-            }
-
-            if ndefStatus == .notSupported {
-                session.alertMessage = self.successMessage("Tag detected but no NDEF message found.")
-                session.invalidate()
-                self.onNDEFMessageReceived?([], tagInfo)
-                return
-            }
-
-            var updatedTagInfo = tagInfo
-            updatedTagInfo["maxSize"] = capacity
-            updatedTagInfo["isWritable"] = ndefStatus == .readWrite
-
-            feliCaTag.readNDEF { (message: NFCNDEFMessage?, error: Error?) in
-                if let error = error {
-                    session.invalidate(errorMessage: self.readErrorMessage("Failed to read NDEF from tag."))
-                    self.onError?(error)
-                    return
-                }
-
-                if let message = message {
-                    session.alertMessage = self.successMessage("Found 1 NDEF message.")
-                    session.invalidate()
-                    self.onNDEFMessageReceived?([message], updatedTagInfo)
-                } else {
-                    session.alertMessage = self.successMessage("Tag detected but no NDEF message found.")
-                    session.invalidate()
-                    self.onNDEFMessageReceived?([], updatedTagInfo)
-                }
-            }
-        }
-    }
-
-    private func handleISO15693Tag(_ iso15693Tag: NFCISO15693Tag, session: NFCTagReaderSession, tagInfo: [String: Any]) {
-        iso15693Tag.queryNDEFStatus { (ndefStatus: NFCNDEFStatus, capacity: Int, error: Error?) in
-            if let error = error {
-                session.invalidate(errorMessage: self.readErrorMessage("Unable to query NDEF status of tag."))
-                self.onError?(error)
-                return
-            }
-
-            if ndefStatus == .notSupported {
-                session.alertMessage = self.successMessage("Tag detected but no NDEF message found.")
-                session.invalidate()
-                self.onNDEFMessageReceived?([], tagInfo)
-                return
-            }
-
-            var updatedTagInfo = tagInfo
-            updatedTagInfo["maxSize"] = capacity
-            updatedTagInfo["isWritable"] = ndefStatus == .readWrite
-
-            iso15693Tag.readNDEF { (message: NFCNDEFMessage?, error: Error?) in
-                if let error = error {
-                    session.invalidate(errorMessage: self.readErrorMessage("Failed to read NDEF from tag."))
-                    self.onError?(error)
-                    return
-                }
-
-                if let message = message {
-                    session.alertMessage = self.successMessage("Found 1 NDEF message.")
-                    session.invalidate()
-                    self.onNDEFMessageReceived?([message], updatedTagInfo)
-                } else {
-                    session.alertMessage = self.successMessage("Tag detected but no NDEF message found.")
-                    session.invalidate()
-                    self.onNDEFMessageReceived?([], updatedTagInfo)
-                }
-            }
-        }
+    private func fail(_ session: NFCReaderSession, message: String, error: Error? = nil) {
+        guard detach(session) else { return }
+        session.invalidate(errorMessage: readErrorMessage(message))
+        onError?(error ?? NSError(domain: "NFCPlugin", code: 0, userInfo: [NSLocalizedDescriptionKey: message]))
     }
 }
-
-// Removed supplemental stubs (logNFCFormatsIfAvailable, tagReaderSessionDidBecomeActive) as they are no longer needed.

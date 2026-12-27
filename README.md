@@ -308,6 +308,8 @@ You can override the mode explicitly:
 
 Legacy booleans `forceFull`, `forceCompat`, and `forceNDEF` map to the options above for backwards compatibility.
 
+If the user taps **Cancel** on the iOS scan sheet, `NFC.onError` receives an `nfcError` event with the system's localized message. You can use this event to stop your loading indicator. A completed scan, a call to `cancelScan()`, or a new `startScan()` replacing a scan won't trigger a cancellation event.
+
 **Returns**: `Promise<void>`
 
 ```typescript
@@ -339,8 +341,8 @@ Immediately invalidates the active iOS CoreNFC reader session (if any). Useful w
 
 Platform notes:
 
-- iOS: Actively ends the session. Calling `startScan()` again after the returned promise resolves is safe.
-- Android: No-op (Android is always passively listening via foreground dispatch or reader mode; you generally just ignore future events or control UI state).
+- On iOS, this ends the scan without emitting `nfcError`. You can call `startScan()` again once the promise resolves.
+- On Android, the app keeps listening via foreground dispatch or reader mode. Ignore subsequent events or update your UI as needed.
 
 ```typescript
 await NFC.cancelScan(); // iOS: ends session; Android: no-op

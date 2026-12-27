@@ -10,7 +10,7 @@ public class NFCPlugin: CAPPlugin, CAPBridgedPlugin {
         CAPPluginMethod(name: "isSupported", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "cancelWriteAndroid", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "startScan", returnType: CAPPluginReturnPromise),
-    CAPPluginMethod(name: "cancelScan", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "cancelScan", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "writeNDEF", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "getStatus", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "setReaderMode", returnType: CAPPluginReturnPromise)
@@ -32,7 +32,13 @@ public class NFCPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     @objc func startScan(_ call: CAPPluginCall) {
-        print("startScan called")
+        // Serialize scan configuration and cancellation with Core NFC's delegate callbacks.
+        DispatchQueue.main.async {
+            self.beginScan(call)
+        }
+    }
+
+    private func beginScan(_ call: CAPPluginCall) {
         if let preferredMode = call.getString("mode") {
             reader.setPreferredReaderMode(preferredMode)
         } else if call.getBool("forceFull") == true {
@@ -49,7 +55,7 @@ public class NFCPlugin: CAPPlugin, CAPBridgedPlugin {
             multipleTags: messages?["multipleTags"] as? String,
             readError: messages?["readError"] as? String
         )
-        reader.onNDEFMessageReceived = { messages, tagInfo in
+        reader.onNDEFMessageReceived = { [weak self] messages, tagInfo in
             var ndefMessages = [[String: Any]]()
 
             if messages.isEmpty {
@@ -87,15 +93,11 @@ public class NFCPlugin: CAPPlugin, CAPBridgedPlugin {
                 response["tagInfo"] = tagInfo
             }
 
-            self.notifyListeners("nfcTag", data: response)
+            self?.notifyListeners("nfcTag", data: response)
         }
 
-        reader.onError = { error in
-            if let nfcError = error as? NFCReaderError {
-                if nfcError.code != .readerSessionInvalidationErrorUserCanceled {
-                    self.notifyListeners("nfcError", data: ["error": nfcError.localizedDescription])
-                }
-            }
+        reader.onError = { [weak self] error in
+            self?.notifyListeners("nfcError", data: ["error": error.localizedDescription])
         }
 
         reader.startScanning()
@@ -103,8 +105,10 @@ public class NFCPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     @objc func cancelScan(_ call: CAPPluginCall) {
-        reader.cancelScanning()
-        call.resolve()
+        DispatchQueue.main.async {
+            self.reader.cancelScanning()
+            call.resolve()
+        }
     }
 
     @objc func writeNDEF(_ call: CAPPluginCall) {
