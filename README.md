@@ -89,6 +89,8 @@ In Xcode:
 > ```
 >
 > Replace the sample identifiers with the values required for your tags. Consult Apple's CoreNFC documentation for the complete list of entitlement keys.
+>
+> For NFC Forum Type 4 tags, include the NDEF application identifier `D2760000850101` in `com.apple.developer.nfc.readersession.iso7816.select-identifiers`. In `full` and `compat` modes, the plugin reads NDEF records from ISO 7816 tags. If a tag is blank or lacks NDEF support, the scan still returns its UID in `tagInfo` and an `ID` record.
 
 ### 2. Add Usage Description
 

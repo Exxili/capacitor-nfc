@@ -312,8 +312,8 @@ import CoreNFC
                 self.readNDEF(from: tag, session: session, tagInfo: info)
             case .iso15693(let tag):
                 self.readNDEF(from: tag, session: session, tagInfo: info)
-            case .iso7816:
-                self.finish(session, messages: [], tagInfo: info)
+            case .iso7816(let tag):
+                self.readNDEF(from: tag, session: session, tagInfo: info)
             @unknown default:
                 self.finish(session, messages: [], tagInfo: info)
             }
@@ -381,11 +381,18 @@ import CoreNFC
             tag.readNDEF { message, error in
                 guard session === self.activeSession else { return }
                 if let error = error {
+                    // Core NFC can report a blank NDEF tag as a zero-length read error.
+                    // Keep the UID and capacity available for the ID fallback.
+                    if (error as? NFCReaderError)?.code == .ndefReaderSessionErrorZeroLengthMessage {
+                        self.finish(session, messages: [], tagInfo: info)
+                        return
+                    }
                     let text = tagInfo == nil ? "Failed to read NDEF message." : "Failed to read NDEF from tag."
                     self.fail(session, message: text, error: error)
                     return
                 }
-                self.finish(session, messages: message.map { [$0] } ?? [], tagInfo: info)
+                let messages = message.flatMap { $0.records.isEmpty ? nil : [$0] } ?? []
+                self.finish(session, messages: messages, tagInfo: info)
             }
         }
     }
